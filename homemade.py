@@ -158,6 +158,16 @@ class MyBot(ExampleEngine):
         total_depth = max(1, int(total_depth))
 
         # --- simple material evaluator (White-positive score) ---
+        # Pull piece values out so other helpers (move ordering) can reuse them.
+        piece_values = {
+            chess.PAWN: 100,
+            chess.KNIGHT: 320,
+            chess.BISHOP: 330,
+            chess.ROOK: 500,
+            chess.QUEEN: 900,
+            chess.KING: 0,  # king material ignored (checkmates handled above)
+        }
+
         def evaluate(b: chess.Board) -> int:
             # Large score for terminal outcomes
             if b.is_game_over():
@@ -166,42 +176,67 @@ class MyBot(ExampleEngine):
                     return 0  # draw
                 return 10_000_000 if outcome.winner is chess.WHITE else -10_000_000
 
-            values = {
-                chess.PAWN: 100,
-                chess.KNIGHT: 320,
-                chess.BISHOP: 330,
-                chess.ROOK: 500,
-                chess.QUEEN: 900,
-                chess.KING: 0,  # king material ignored (checkmates handled above)
-            }
             score = 0
-            for pt, v in values.items():
+            for pt, v in piece_values.items():
                 score += v * (len(b.pieces(pt, chess.WHITE)) - len(b.pieces(pt, chess.BLACK)))
             return score
 
         # --- plain minimax (no alpha-beta) ---
-        def minimax(b: chess.Board, depth: int, maximizing: bool) -> int:
+        # Alpha-beta implementation (replaces plain minimax for much better pruning performance).
+        # Keeps the same inputs/outputs as before but adds alpha/beta bounds.
+        # Simple move ordering: captures and promotions first (MVV/LVA-ish scoring).
+        def order_moves(b: chess.Board, moves):
+            scored = []
+            for m in moves:
+                score = 0
+                # Promotion bonus
+                if m.promotion is not None:
+                    score += 1000
+                # Capture score (MVV/LVA-ish)
+                if b.is_capture(m):
+                    victim = b.piece_type_at(m.to_square) or chess.PAWN
+                    attacker = b.piece_type_at(m.from_square) or chess.PAWN
+                    # prefer captures of high-value pieces by low-value attackers
+                    score += 10000 + piece_values.get(victim, 0) - piece_values.get(attacker, 0)
+                scored.append((score, m))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return [m for _, m in scored]
+
+
+        def alphabeta(b: chess.Board, depth: int, alpha: int, beta: int, maximizing: bool) -> int:
             if depth == 0 or b.is_game_over():
                 return evaluate(b)
 
             if maximizing:
-                best = -10**12
-                for m in b.legal_moves:
+                value = -10**12
+                moves = order_moves(b, list(b.legal_moves))
+                for m in moves:
                     b.push(m)
-                    val = minimax(b, depth - 1, False)
+                    val = alphabeta(b, depth - 1, alpha, beta, False)
                     b.pop()
-                    if val > best:
-                        best = val
-                return best
+                    if val > value:
+                        value = val
+                    if val > alpha:
+                        alpha = val
+                    if alpha >= beta:
+                        # Beta cutoff
+                        break
+                return value
             else:
-                best = 10**12
-                for m in b.legal_moves:
+                value = 10**12
+                moves = order_moves(b, list(b.legal_moves))
+                for m in moves:
                     b.push(m)
-                    val = minimax(b, depth - 1, True)
+                    val = alphabeta(b, depth - 1, alpha, beta, True)
                     b.pop()
-                    if val < best:
-                        best = val
-                return best
+                    if val < value:
+                        value = val
+                    if val < beta:
+                        beta = val
+                    if beta <= alpha:
+                        # Alpha cutoff
+                        break
+                return value
 
         # --- root move selection ---
         legal = list(board.legal_moves)
@@ -213,16 +248,21 @@ class MyBot(ExampleEngine):
         best_move = None
         best_eval = -10**12 if maximizing else 10**12
 
-        # Lookahead depth chosen by the simple time heuristic; subtract one for the root move
-        for m in legal:
-            board.push(m)
-            val = minimax(board, total_depth - 1, not maximizing)
-            board.pop()
+        # Iterative deepening from depth 1..total_depth. This improves move ordering and
+        # ensures we have a usable best_move if interrupted early.
+        for depth in range(1, total_depth + 1):
+            logger.debug(f"MyBot: iterative deepening depth={depth}")
+            # Order root moves for this iteration
+            root_moves = order_moves(board, legal)
+            for m in root_moves:
+                board.push(m)
+                val = alphabeta(board, depth - 1, -10**12, 10**12, not maximizing)
+                board.pop()
 
-            if maximizing and val > best_eval:
-                best_eval, best_move = val, m
-            elif not maximizing and val < best_eval:
-                best_eval, best_move = val, m
+                if maximizing and val > best_eval:
+                    best_eval, best_move = val, m
+                elif not maximizing and val < best_eval:
+                    best_eval, best_move = val, m
 
         # Fallback in rare cases (shouldn't trigger)
         if best_move is None:
